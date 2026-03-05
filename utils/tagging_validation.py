@@ -1,0 +1,170 @@
+#!/usr/bin/env python
+# coding: utf-8
+
+import os 
+import numpy as np
+from matplotlib import pyplot as plt 
+import pandas as pd 
+import argparse
+import pickle 
+import csv 
+import json
+
+
+
+## opening class list 
+Df_classes = pd.read_csv('utils/TaggingCategory.csv')
+
+dict_allcats = {}
+fewlabels = []
+for curcat in Df_classes.columns:
+    list_curcat = []
+    for idx, curclass in enumerate(Df_classes[curcat]):
+        if curclass is not np.nan:
+            list_curcat.append(curclass)
+            fewlabels.append(curclass)
+    
+    dict_allcats[curcat] = list_curcat
+
+def linear(Df):
+
+    Df['press'] = np.exp(Df.dB*(np.log(10)/20))
+    return Df
+
+# Load label
+with open('utils/class_labels_indices.csv', 'r') as f:
+    reader = csv.reader(f, delimiter=',')
+    lines = list(reader)
+
+labels = []
+ids = []    # Each label has a unique id such as "/m/068hy"
+for i1 in range(1, len(lines)):
+    id = lines[i1][1]
+    label = lines[i1][2]
+    ids.append(id)
+    labels.append(label)
+
+def return_preprocessed(Df):
+    # data
+    allprobas = np.stack(Df['clipwise_output'])
+    labelmax = np.argmax(allprobas,axis=1)
+    allembed = np.stack(Df['embedding'])        
+
+    return allprobas,labelmax,allembed
+
+def subset_probas(Df,search_labels):
+    allprobas,_,_ = return_preprocessed(Df)
+
+    ind_list = []
+    newlabellist = []
+    notfound = []
+    for curlabel in search_labels:
+        try:
+            ind_list.append(int(np.argwhere([c==curlabel for c in labels])))
+            newlabellist.append(curlabel)
+        except:
+            #print(f"Label {curlabel} not present in PANN training")
+            notfound.append(curlabel)
+
+    return allprobas[:,ind_list],newlabellist,notfound   
+
+# Audio Tagging
+
+def load_obj_tag(name ):
+    with open(name , 'rb') as f:
+        return pickle.load(f)
+
+DEFAULT_MACRO_CAT = {
+    'geophony': ['Wind', 'Rain', 'River', 'Wave', 'Thunder'],
+    'biophony': ['Bird', 'Amphibian', 'Insect', 'Mammal', 'Reptile'],
+    'anthropophony': ['Walking', 'Cycling', 'Beep', 'Car', 'Car honk', 'Motorbike', 'Plane', 'Helicoptere', 'Boat', 'Others_motors', 'Shoot', 'Bell', 'Talking', 'Kitchen sounds', 'Rolling shutter'],
+    'buzz': ['Buzz'],
+    'domesticanimals': ['Dog bark', 'Rooster']
+}
+
+def calculate_macro_categories(Df_new, macro_cat=None):
+    """
+    Populate macro categories in Df_new. If macro_cat is None, uses DEFAULT_MACRO_CAT.
+    """
+    if macro_cat is None:
+        macro_cat = DEFAULT_MACRO_CAT
+
+    for cursubcat in macro_cat.keys():
+        try:
+            curlabels = ['tag_' + i for i in macro_cat[cursubcat]]
+            curDf = Df_new[curlabels]
+            Df_new[cursubcat] = curDf.max(axis=1)
+        except Exception:
+            Df_new[cursubcat] = -1.0
+
+    return Df_new
+
+def tagging_validate(Df,fewlabels=fewlabels,dict_allcats=dict_allcats,macro_cat=DEFAULT_MACRO_CAT):
+    
+    probas,newlabellist,notfound = subset_probas(Df,fewlabels)
+
+    fewlabels = newlabellist
+
+    ### Lets first generate a csv with all the probabilities, no grouping
+    # 
+    # # create Dataframe from Dict
+
+    Df_new = pd.DataFrame()
+    Df_new['name'] = Df['name']
+    Df_new['start'] = Df['start']
+    Df_new['datetime'] = Df['datetime']
+    Df_new['flacfile'] = Df['flacfile']
+
+    ### Now let s generate another csv to have the matching with categories of the manual identification protocol
+    ### to do that, we take the maximum probability in the subcategory identified by the dictionnary 
+    ### We parse using the dictionnary dict_allcats
+
+    for cursubcat in dict_allcats.keys():
+        curlabels = dict_allcats[cursubcat]
+
+        probas_sub,newlabellist_sub,_ = subset_probas(Df,curlabels)
+
+        if probas_sub.shape[1] == 0:
+            Df_new[cursublabel] = 0.0
+            continue
+        probas_max = np.max(probas_sub,axis=1)
+
+        cursublabel = 'tag_' + cursubcat
+
+        Df_new[cursublabel] = probas_max
+
+    
+
+    
+
+    ### And Finally let's do an estimation of BioPhony, Antropophony and Geophony level using audio tagging results 
+    ### For that, we group the categories accordingly : 
+    Df_new = calculate_macro_categories(Df_new,macro_cat)
+    
+    return Df_new
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Script to regroup tagging output into a csv file')
+    parser.add_argument('--input', default=None, type=str, help='Path to csv file')
+    parser.add_argument('--macro-json', default=None, type=str, help='Optional path to JSON file defining macro categories')
+
+    args = parser.parse_args()
+
+    ## load macro categories json if provided
+    macro_cat_loaded = None
+    if args.macro_json:
+        with open(args.macro_json, 'r') as jf:
+            macro_cat_loaded = json.load(jf)
+
+    ## the filename is extracted from the input path but adding the "validated" suffix
+    
+    ## saved file is the same path as input file but adding _validated before .csv
+    base, ext = os.path.splitext(args.input)
+    CSV_SAVE = base + '_validated' + ext
+    
+    Df = pd.read_csv(args.input)
+
+    Df_new = calculate_macro_categories(Df, macro_cat_loaded)
+
+    Df_new.sort_values(by=['datetime','start']).to_csv(CSV_SAVE,index=False)
